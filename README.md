@@ -18,6 +18,8 @@ sonucu büyük ölçüde belirler. Para atılmadan önce tahmin yapılamaz.
 | `live.py` | Kameradan gerçek zamanlı tahmin |
 | `sim.py` | Sentetik atışlar ve demo videosu |
 | `evaluate.py` | Simülasyonda isabet ölçümü (fps ve dönüş hızına göre) |
+| `train_ai.py` | Küçük sinir ağını eğitir ve fizik yöntemiyle karşılaştırır |
+| `flipnet.pt` | Eğitilmiş ağ (120 fps, simülasyon verisi) |
 | `vlm_test.py` | Yerel görüntü modelini (Ollama) fizik yöntemiyle karşılaştırır |
 
 ## Kurulum
@@ -63,7 +65,25 @@ Kare hızı, dönüş hızının iki katından belirgin biçimde yüksek olmalı
 bilinir ve zıplama yalnızca para dik düştüğünde rastgele sayılır. Program ayrıca kendine fazla
 güvenir: "%90 ve üzeri" dediği tahminlerin %88'i doğru çıkmıştır (30 fps dahil tüm testler).
 
-## Yerel yapay zekâ modeli
+## Kendi eğittiğimiz sinir ağı
+
+`train_ai.py`, 100.000 simüle atışla 1,25 milyon parametreli bir GRU eğitir. Ağ para takibinin
+çıktısını kare kare okur; paranın açısını, dönüş hızını ve kalan süreyi tahmin eder, çıkış
+katmanı bunlardan üstte kalacak yüzü hesaplar. Bir CPU çekirdeğinde kare başına 0,9 ms sürer.
+
+Eğitimde görülmemiş 1000 simüle atışta isabet (%), 120 fps, 8-38 tur/sn:
+
+| Uçuşun görülen kısmı | %25 | %50 | %75 | %100 |
+|---|---:|---:|---:|---:|
+| Sinir ağı | 95,4 | 96,0 | 95,6 | 96,0 |
+| Fizik | 86,7 | 95,6 | 96,2 | 96,0 |
+| Sinir ağı, para 8 kare geç yakalanırsa | 83,1 | 95,8 | 95,7 | 96,4 |
+| Fizik, para 8 kare geç yakalanırsa | 65,4 | 95,1 | 95,9 | 95,8 |
+
+Ağın üstünlüğü erken tahmindedir. Ağ henüz gerçek atışla denenmedi ve `live.py` içinde
+kullanılmıyor. Eğitim için ayrıca `pip install torch` gerekir.
+
+## Hazır görüntü modeli (muse-glimmer)
 
 Aynı 40 simüle atışta, uçuşun ilk yarısı gösterilerek (120 fps, ortalama 15 tur/sn):
 
