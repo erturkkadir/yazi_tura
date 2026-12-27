@@ -5,6 +5,10 @@
 Setup: camera at coin height looking sideways at the flip, coin faces marked
 with two different saturated colours, a soft landing surface (cloth/towel).
 
+The call comes from the trained network (flipnet.pt). The physics code takes over
+for the first frames, when the camera does not run near 120 fps, when the scale is
+unknown (key l), or when PyTorch is not installed; --no-ai uses physics only.
+
 Keys
   1 / 2   hold the HEADS / TAILS colour inside the centre box, press to learn it
   l       coin resting on the landing surface -> store the landing row and scale
@@ -21,6 +25,7 @@ import math
 import os
 import sys
 import time
+from collections import deque
 
 import cv2
 import numpy as np
@@ -54,6 +59,42 @@ def learn_colour(frame):
     return [list(lo), list(hi)]
 
 
+class FrameClock:
+    """Turns jittery arrival times into the camera's steady frame times."""
+
+    def __init__(self, fps):
+        self.gaps = deque([1 / fps], maxlen=120)
+        self.period = 1 / fps
+        self.raw = self.clean = None
+
+    def __call__(self, t):
+        if self.raw is None:
+            self.raw = self.clean = t
+            return t
+        self.gaps.append(max(t - self.raw, 0.0))
+        self.raw = t
+        mid = max(float(np.median(self.gaps)), 1e-6)
+        self.period = max(sum(self.gaps) / sum(max(1, int(g / mid + 0.35)) for g in self.gaps), 1e-6)
+        # a late frame counts as "one was lost" only when it is clearly late
+        steps = max(1, int((t - self.clean) / self.period + 0.35))
+        c = self.clean + steps * self.period
+        c += 0.05 * (t - c)
+        self.clean = t if abs(t - c) > 3 * self.period else c
+        return self.clean
+
+
+def has_camera_clock(cap):
+    """True if the driver stamps the frames itself (V4L2 does); better than our own clock."""
+    cam, own = [], []
+    for _ in range(12):
+        if not cap.read()[0]:
+            return False
+        cam.append(cap.get(cv2.CAP_PROP_POS_MSEC) / 1000)
+        own.append(time.perf_counter())
+    span = own[-1] - own[2]
+    return all(b > a for a, b in zip(cam, cam[1:])) and 0.7 * span < cam[-1] - cam[2] < 1.4 * span
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", default="0", help="camera index or path")
@@ -65,7 +106,17 @@ def main():
     ap.add_argument("--coin-mm", type=float, default=26.0)
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--log", default="flips.csv")
+    ap.add_argument("--no-ai", action="store_true", help="physics only, no neural network")
     a = ap.parse_args()
+
+    net, fps_range, ai_note = None, (0, 0), "AI off"
+    if not a.no_ai:
+        try:
+            from flipnet import FPS_RANGE as fps_range, LiveNet
+            net = LiveNet()
+        except (ImportError, OSError) as e:
+            ai_note = "AI off: no PyTorch or flipnet.pt"
+            print(f"{ai_note} ({e}); using physics only")
 
     cfg = load_config(a.config)
     dev = int(a.device) if a.device.isdigit() else a.device
@@ -93,15 +144,19 @@ def main():
     lost_since = None
     last_xy = None
     n_ok = n_all = 0
-    fps_meas, t_prev = 0.0, time.perf_counter()
+    n_ai = n_ai_ok = n_ph_ok = 0                 # flips where both methods answered
+    p_ai = p_ai_apex = None   # network output for the flight in progress
+    use_ai = False
+    cam_clock = has_camera_clock(cap)
+    clock = FrameClock(a.fps)
 
     while True:
         ok, frame = cap.read()
-        t = time.perf_counter()
         if not ok:
             break
-        fps_meas = 0.9 * fps_meas + 0.1 / max(t - t_prev, 1e-6)
-        t_prev = t
+        t = clock(cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 if cam_clock else time.perf_counter())
+        period = clock.period
+        fps_meas = 1 / period
         obs = tracker(frame, near=last_xy if pred is not None else None)
         if obs is not None:
             last_xy = (obs.cx, obs.cy)
@@ -119,9 +174,15 @@ def main():
                     steps = [recent[i][1].cy - recent[i + 1][1].cy for i in range(3)]
                     if dt > 0 and rise / dt > frame.shape[0] and min(steps) > 0:
                         pred = FlipPredictor(land_y, h_prior)
+                        current = apex = p_ai = p_ai_apex = None
+                        use_ai = bool(net and cfg["px_per_m"]
+                                      and fps_range[0] <= fps_meas <= fps_range[1])
+                        if use_ai:
+                            net.start(land_y, cfg["px_per_m"], period)
                         for ts, o in recent[1:]:
                             pred.add(ts, o)
-                        current = apex = None
+                            if use_ai:
+                                net.add(ts, o)
                         lost_since = None
             else:
                 recent = []
@@ -129,12 +190,15 @@ def main():
             if obs is not None:
                 lost_since = None
                 pred.add(t, obs)
+                if use_ai:
+                    p_ai = net.add(t, obs)
                 current = pred.predict() or current
                 tr = pred.trajectory()
                 if apex is None and current is not None and tr is not None:
                     t0, (_, v, hh), _ = tr
                     if v + 2 * hh * (t - t0) > 0:     # moving down: passed the top
                         apex = (current, t)
+                        p_ai_apex = p_ai
             elif lost_since is None:
                 lost_since = t
             landed = obs is not None and land_y and obs.cy >= land_y - 3 and len(pred) > 6
@@ -142,16 +206,28 @@ def main():
                       (current is not None and t > current.t_land + 0.05)
             if landed or timeout:
                 if current is not None:
-                    final = {"p_raw": current.p_raw, "rev_s": current.rev_s, "n": current.n,
+                    final = {"p_raw": current.p_raw, "p_ai": p_ai, "p_ai_apex": p_ai_apex, "rev_s": current.rev_s, "n": current.n,
                              "p_raw_apex": apex[0].p_raw if apex else None,
                              "lead_ms": 1000 * (current.t_land - apex[1]) if apex else None}
                 pred, recent = None, []
 
-        shown = current if pred is not None else None
-        p_show = shown.p_heads(polarity) if shown else (
-            (final["p_raw"] if polarity > 0 else 1 - final["p_raw"]) if final else None)
+        if pred is not None:
+            p_phys, p_net = current.p_raw if current else None, p_ai
+        else:
+            p_phys, p_net = (final["p_raw"], final["p_ai"]) if final else (None, None)
+        p_show = p_phys if p_net is None else p_net
+        if p_show is not None and polarity < 0:
+            p_show = 1 - p_show
         lines = [f"{fps_meas:5.0f} fps   polarity {polarity:+d} ({cfg['polarity_score']:+d})"
                  f"   score {n_ok}/{n_all}"]
+        if net is None:
+            lines.append(ai_note)
+        elif not cfg["px_per_m"]:
+            lines.append("AI waiting for the scale (key l), physics only")
+        elif not fps_range[0] <= fps_meas <= fps_range[1]:
+            lines.append(f"AI needs {fps_range[0]}-{fps_range[1]} fps, physics only")
+        else:
+            lines.append(f"AI on   AI {n_ai_ok}/{n_ai}   physics {n_ph_ok}/{n_ai}")
         if final and pred is None:
             lines.append(f"spin {final['rev_s']:.1f} rev/s, {final['n']} frames  ->  h = TURA, t = YAZI")
         if not land_y:
@@ -181,8 +257,13 @@ def main():
             save_config(a.config, cfg)
         elif key in (ord("h"), ord("t")) and final is not None:
             truth = 1 if key == ord("h") else -1
-            raw = 1 if final["p_raw"] >= 0.5 else -1
+            phys = 1 if final["p_raw"] >= 0.5 else -1
+            raw = phys if final["p_ai"] is None else (1 if final["p_ai"] >= 0.5 else -1)
             n_all += 1
+            if final["p_ai"] is not None:
+                n_ai += 1
+                n_ai_ok += raw * polarity == truth
+                n_ph_ok += phys * polarity == truth
             n_ok += raw * polarity == truth
             cfg["polarity_score"] += raw * truth      # learns the spin direction
             save_config(a.config, cfg)
@@ -191,12 +272,14 @@ def main():
                 wr = csv.writer(fh)
                 if new:
                     wr.writerow(["time", "truth", "p_raw", "p_raw_apex", "lead_ms", "rev_s",
-                                 "frames", "polarity_used", "fps"])
+                                 "frames", "polarity_used", "fps", "p_ai", "p_ai_apex"])
                 wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), "H" if truth > 0 else "T",
                              f"{final['p_raw']:.3f}",
                              "" if final["p_raw_apex"] is None else f"{final['p_raw_apex']:.3f}",
                              "" if final["lead_ms"] is None else f"{final['lead_ms']:.0f}",
-                             f"{final['rev_s']:.2f}", final["n"], polarity, f"{fps_meas:.0f}"])
+                             f"{final['rev_s']:.2f}", final["n"], polarity, f"{fps_meas:.0f}",
+                             "" if final["p_ai"] is None else f"{final['p_ai']:.3f}",
+                             "" if final["p_ai_apex"] is None else f"{final['p_ai_apex']:.3f}"])
             final = None
 
     cap.release()

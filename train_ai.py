@@ -21,6 +21,7 @@ from torch import nn
 
 import sim
 from flipcore import CoinTracker, FlipPredictor
+from flipnet import FlipNet, features
 
 FPS = 120
 REV = (8, 38)        # mean spin range, rev/s
@@ -28,18 +29,6 @@ MAXLEN = 96
 CUTS = (0.25, 0.5, 0.75, 1.0)
 SWAP = [0, 1, 2, 3, 5, 4, 6]                           # exchanges the two faces
 SIGN = np.array([1, 1, 1, 1, 1, 1, -1], np.float32)
-FACE_AREA = np.pi / 4 * (sim.COIN_D * sim.PX_PER_M) ** 2
-
-
-def features(samples):
-    """(t, cx, cy, area_h, area_t) rows -> network input, one row per frame."""
-    a = np.asarray(samples, np.float32)
-    t = a[:, 0] - a[0, 0]
-    dt = np.diff(t, prepend=t[:1])
-    y = (sim.LAND_ROW - a[:, 2]) / sim.PX_PER_M          # metres above landing
-    dy = np.diff(y, prepend=y[:1])
-    h, tl = a[:, 3] / FACE_AREA, a[:, 4] / FACE_AREA
-    return np.stack([t * 2, dt * 100, y * 2, dy * 20, h, tl, h - tl], 1).astype(np.float32)
 
 
 def fast_flip(rng, bg, tracker):
@@ -113,22 +102,38 @@ def test_chunk(args):
     return out
 
 
-class FlipNet(nn.Module):
-    def __init__(self, hidden=256, layers=3):
-        super().__init__()
-        self.inp = nn.Linear(7, hidden)
-        self.gru = nn.GRU(hidden, hidden, layers, batch_first=True)
-        self.out = nn.Sequential(nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, 5))
+def augment(x, n, lab):
+    """What real cameras do: late catch, lost frames, other fps, wrong scale, smaller paint.
 
-    def parts(self, x, state=None):
-        h, state = self.gru(torch.tanh(self.inp(x)), state)
-        a, b, w, t, k = self.out(h).unbind(-1)
-        phase = torch.atan2(b, a + 1e-6)
-        return phase, 150 + 60 * w, 0.25 + 0.15 * t, nn.functional.softplus(k), (a, b), state
+    x (B, T, 7) features, n (B,) frames, lab (B, 4) up / spin / flight time / time left at frame 0.
+    """
+    B, T, _ = x.shape
+    dev = x.device
 
-    def forward(self, x, state=None):
-        phase, spin, left, k, _, state = self.parts(x, state)
-        return k * torch.cos(phase + spin * left), state
+    def rand(lo, hi):
+        return lo + (hi - lo) * torch.rand(B, 1, device=dev)
+
+    idx = torch.arange(T, device=dev)
+    late = torch.randint(-6, 13, (B, 1), device=dev).clamp(min=0)
+    lost = torch.rand(B, T, device=dev) < rand(-0.05, 0.10)
+    keep = (idx >= late) & (idx < n[:, None]) & ~lost
+    order = torch.argsort(keep.int(), dim=1, descending=True, stable=True)
+    x = x.gather(1, order[..., None].expand(-1, -1, 7))
+    n = keep.sum(1)
+    up, spin, t_land, left0 = lab.T[:, :, None]
+    # slower time with proportionally taller flights obeys the same gravity = another fps
+    c = rand(0.85, 1.18)
+    scale = rand(0.90, 1.10)                             # wrong pixels-per-metre
+    paint = rand(0.75, 1.05)
+    t = x[..., 0] / 2 * c
+    left0 = left0 * c - t[:, :1]
+    t = t - t[:, :1]
+    y = x[..., 2] / 2 * c ** 2 * scale
+    h, tl = x[..., 4] * scale ** 2 * paint, x[..., 5] * scale ** 2 * paint
+    dt, dy = torch.zeros_like(t), torch.zeros_like(y)
+    dt[:, 1:], dy[:, 1:] = t[:, 1:] - t[:, :-1], y[:, 1:] - y[:, :-1]
+    x = torch.stack([t * 2, dt * 100, y * 2, dy * 20, h, tl, h - tl], -1)
+    return x, n[:, None], up, spin / c, t_land * c, left0
 
 
 def main():
@@ -138,6 +143,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=4)
     ap.add_argument("--workers", type=int, default=20)
     ap.add_argument("--cache", help="training data .npz: reused if it exists, else written")
+    ap.add_argument("--init", help="start from these weights")
     ap.add_argument("--out", default="flipnet.pt")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -159,6 +165,8 @@ def main():
     print(f"{len(X)} training flips, {len(test)} test flips, {time.time() - t0:.0f} s", flush=True)
 
     net = FlipNet().to(dev)
+    if a.init:
+        net.load_state_dict(torch.load(a.init, map_location=dev))
     opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-3)
     steps_idx = torch.arange(MAXLEN, device=dev)
     n_val = 2000
@@ -168,14 +176,7 @@ def main():
         for g in opt.param_groups:
             g["lr"] = 1e-3 * min(1, step / 300 + 0.01) * (0.5 + 0.5 * np.cos(np.pi * frac))
         i = torch.randint(n_val, len(X), (512,), device=dev)
-        # the camera often catches the coin late: drop the first 0..12 frames
-        drop = (torch.randint(-6, 13, (len(i), 1), device=dev)).clamp(min=0)
-        n = L[i, None] - drop
-        x = X[i].gather(1, (steps_idx + drop).clamp(max=MAXLEN - 1)[..., None].expand(-1, -1, 7)).clone()
-        (up, w, t_land, left0) = Y[i].T[:, :, None]
-        left0 = left0 - x[:, :1, 0] / 2
-        x[..., 0] -= x[:, :1, 0].clone()
-        x[:, 0, 1] = x[:, 0, 3] = 0
+        x, n, up, w, t_land, left0 = augment(X[i], L[i], Y[i])
         mask = (steps_idx >= 8) & (steps_idx < n)
         swap = torch.rand(len(i), 1, device=dev) < 0.5       # tails-up start: other faces
         x = torch.where(swap[..., None], x[..., SWAP] * sign, x)

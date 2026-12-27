@@ -19,7 +19,7 @@ sonucu büyük ölçüde belirler. Para atılmadan önce tahmin yapılamaz.
 | `sim.py` | Sentetik atışlar ve demo videosu |
 | `evaluate.py` | Simülasyonda isabet ölçümü (fps ve dönüş hızına göre) |
 | `train_ai.py` | Küçük sinir ağını eğitir ve fizik yöntemiyle karşılaştırır |
-| `flipnet.pt` | Eğitilmiş ağ (120 fps, simülasyon verisi) |
+| `flipnet.py`, `flipnet.pt` | Ağın kendisi ve eğitilmiş ağırlıkları (simülasyon verisi) |
 | `vlm_test.py` | Yerel görüntü modelini (Ollama) fizik yöntemiyle karşılaştırır |
 
 ## Kurulum
@@ -75,13 +75,22 @@ Eğitimde görülmemiş 1000 simüle atışta isabet (%), 120 fps, 8-38 tur/sn:
 
 | Uçuşun görülen kısmı | %25 | %50 | %75 | %100 |
 |---|---:|---:|---:|---:|
-| Sinir ağı | 95,4 | 96,0 | 95,6 | 96,0 |
+| Sinir ağı | 94,3 | 95,2 | 96,0 | 95,8 |
 | Fizik | 86,7 | 95,6 | 96,2 | 96,0 |
-| Sinir ağı, para 8 kare geç yakalanırsa | 83,1 | 95,8 | 95,7 | 96,4 |
+| Sinir ağı, para 8 kare geç yakalanırsa | 77,7 | 95,4 | 96,2 | 96,0 |
 | Fizik, para 8 kare geç yakalanırsa | 65,4 | 95,1 | 95,9 | 95,8 |
 
-Ağın üstünlüğü erken tahmindedir. Ağ henüz gerçek atışla denenmedi ve `live.py` içinde
-kullanılmıyor. Eğitim için ayrıca `pip install torch` gerekir.
+Ağın üstünlüğü erken tahmindedir; uçuşun yarısından sonra iki yöntem eşittir. Eğitimde farklı
+fps, yanlış ölçek, kayıp kare ve geç yakalama da gösterilir, yoksa ağ bunlarda çöker.
+Ağ henüz gerçek atışla denenmedi.
+
+`live.py` tahmini bu ağdan alır ve ekranda ağ ile fizik kodunun skorunu yan yana gösterir.
+Şu durumlarda kendiliğinden fizik koduna döner: ilk 8 kare, kamera 105-135 fps dışında,
+`l` tuşuyla ölçek kaydedilmemiş, PyTorch kurulu değil. `--no-ai` ağı kapatır.
+
+```bash
+.venv/bin/pip install torch      # ağ için gerekir
+```
 
 ## Hazır görüntü modeli (muse-glimmer)
 
